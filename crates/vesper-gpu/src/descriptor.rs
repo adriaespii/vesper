@@ -1497,10 +1497,11 @@ struct ViewEntry {
     last_used: std::sync::atomic::AtomicU64,
     /// False while the slot sits in [`Views::free`].
     live: bool,
-    /// True if the slot was last freed by idle eviction rather than
-    /// resource release (`forget`), so stale reads of retired slots can be
-    /// counted.
-    retired: bool,
+    /// Recent generations of this slot retired by idle eviction (preserved
+    /// across slot reuse so stale reads of a retired handle are still
+    /// counted in `RETIRED_READS` even after a newer view takes the slot).
+    retired_gens: [u32; 4],
+    retired_next: u8,
 }
 
 impl ViewEntry {
@@ -1510,8 +1511,21 @@ impl ViewEntry {
             generation,
             last_used: std::sync::atomic::AtomicU64::new(frame),
             live: true,
-            retired: false,
+            retired_gens: [0; 4],
+            retired_next: 0,
         }
+    }
+
+    #[inline]
+    fn note_retired(&mut self, old_generation: u32) {
+        let idx = usize::from(self.retired_next) % self.retired_gens.len();
+        self.retired_gens[idx] = old_generation;
+        self.retired_next = ((idx + 1) % self.retired_gens.len()) as u8;
+    }
+
+    #[inline]
+    fn was_retired(&self, generation: u32) -> bool {
+        generation != 0 && self.retired_gens.contains(&generation)
     }
 
     #[inline]
@@ -1707,14 +1721,15 @@ impl Views {
     }
 
     /// Look up table entry `i` at `generation`, touching `last_used` on hit
-    /// and counting any stale read of an idle-retired slot.
+    /// and counting any stale read of an idle-retired generation (even after
+    /// the slot has been reused by a newer view).
     fn lookup_entry(&self, i: u32, generation: u32, now: u64) -> Option<View> {
         let slot = self.list.get(i as usize)?;
         if slot.live && slot.generation == generation {
             slot.touch(now);
             return Some(slot.view.clone());
         }
-        if slot.retired {
+        if slot.was_retired(generation) {
             RETIRED_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         None
@@ -1752,9 +1767,10 @@ impl Views {
             if self.index.get(&slot.view) == Some(&(idx as u32)) {
                 self.index.remove(&slot.view);
             }
+            let old_gen = slot.generation;
             slot.live = false;
-            slot.retired = true;
-            slot.generation = ((slot.generation + 1) & GENERATIONS).max(1);
+            slot.note_retired(old_gen);
+            slot.generation = ((old_gen + 1) & GENERATIONS).max(1);
             self.free.push(idx as u32);
             evicted += 1;
         }
@@ -1782,7 +1798,6 @@ impl Views {
                         slot.view = view.clone();
                         slot.touch(now);
                         slot.live = true;
-                        slot.retired = false;
                         i
                     }
                     None => {
@@ -2065,7 +2080,6 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         let slot = &mut views.list[i as usize];
         slot.live = false;
-        slot.retired = false;
         // (Below the bits that say a record is no table entry.)
         slot.generation = ((generation + 1) & GENERATIONS).max(1);
         // The view's other resource (a counter) keeps a stale entry, which
@@ -2872,10 +2886,12 @@ mod tests {
         }
         assert_eq!(views.list.len(), 100, "table did not grow past 100 slots");
         assert_eq!(views.free.len(), 0);
-        // Old retired generations still fail even after slots are reused.
+        // Old retired generations still fail AND still count as retired reads even after slots are reused.
+        let before_reuse_reads = RETIRED_READS.load(Relaxed);
         for ([i, generation], _) in &handles[10..] {
             assert_eq!(views.lookup_entry(*i, *generation, 1_813), None);
         }
+        assert_eq!(RETIRED_READS.load(Relaxed) - before_reuse_reads, 90);
     }
 
     #[test]
