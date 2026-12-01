@@ -1562,6 +1562,9 @@ struct Views {
     shape_cap: usize,
     /// Cursor for sliced idle-eviction sweeps across `list`.
     sweep_cursor: usize,
+    /// Last frame a sweep slice ran, preventing repeated scans per frame
+    /// under `entry()` when `free` is empty.
+    last_sweep_frame: u64,
 }
 
 impl Views {
@@ -1575,6 +1578,7 @@ impl Views {
             shape_index: std::collections::HashMap::new(),
             shape_cap: shape_cap.min(SHAPES),
             sweep_cursor: 0,
+            last_sweep_frame: 0,
         }
     }
 }
@@ -1615,14 +1619,15 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// into the idle-evictable table.
 const PLACED_SHAPE_CAP: usize = 262_144;
 /// Idle frame age before a resource-less table entry (`View::Placed` or
-/// `View::Constant`) is retired and its slot recycled (~60s at 30 FPS).
-const IDLE_EVICT_FRAMES: u64 = 1_800;
+/// `View::Constant`) is retired and its slot recycled (~20s at 30 FPS).
+const IDLE_EVICT_FRAMES: u64 = 600;
 /// Minimum table size before periodic or on-insert idle eviction runs.
 const EVICT_HIGH_WATER: usize = 65_536;
-/// Number of table entries inspected per sliced idle-eviction sweep.
+/// Minimum/maximum table entries inspected per sliced idle-eviction sweep.
 const SWEEP_SLICE: usize = 4096;
+const SWEEP_SLICE_MAX: usize = 32_768;
 /// Minimum frames between periodic background sweep slices in `sync_heaps`.
-const SWEEP_PERIOD_FRAMES: u64 = 16;
+const SWEEP_PERIOD_FRAMES: u64 = 4;
 
 /// Counters for idle eviction diagnostics: retired entries and any reads
 /// that hit a retired slot (expected to stay 0).
@@ -1812,8 +1817,14 @@ impl Views {
                 i
             }
             None => {
-                if view_evict_on() && self.free.is_empty() && self.list.len() >= EVICT_HIGH_WATER {
-                    self.evict_idle_slice(now, IDLE_EVICT_FRAMES, SWEEP_SLICE);
+                if view_evict_on()
+                    && self.free.is_empty()
+                    && self.list.len() >= EVICT_HIGH_WATER
+                    && self.last_sweep_frame != now
+                {
+                    self.last_sweep_frame = now;
+                    let slice = (self.list.len() / 64).clamp(SWEEP_SLICE, SWEEP_SLICE_MAX);
+                    self.evict_idle_slice(now, IDLE_EVICT_FRAMES, slice);
                 }
                 let i = match self.free.pop() {
                     Some(i) => {
@@ -1860,10 +1871,16 @@ fn maybe_sweep_idle_views() {
     {
         return;
     }
-    if views_read().list.len() < EVICT_HIGH_WATER {
+    let len = views_read().list.len();
+    if len < EVICT_HIGH_WATER {
         return;
     }
-    views_write().evict_idle_slice(now, IDLE_EVICT_FRAMES, SWEEP_SLICE);
+    let slice = (len / 64).clamp(SWEEP_SLICE, SWEEP_SLICE_MAX);
+    let mut views = views_write();
+    if views.last_sweep_frame != now {
+        views.last_sweep_frame = now;
+        views.evict_idle_slice(now, IDLE_EVICT_FRAMES, slice);
+    }
 }
 
 /// The two words that name `view` in a record: the view itself where its
