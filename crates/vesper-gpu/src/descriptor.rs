@@ -1129,12 +1129,22 @@ pub(crate) fn sync_line(frames: f64) {
     }
     let retired = RETIRED_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
     let retired_reads = RETIRED_READS.load(std::sync::atomic::Ordering::Relaxed);
-    if retired > 0 || retired_reads > 0 {
-        tracing::info!(
-            retired,
-            retired_reads,
-            "placed-view table idle eviction totals"
-        );
+    {
+        let views = views_read();
+        let list_len = views.list.len();
+        let free_len = views.free.len();
+        let shapes_len = views.shapes.len();
+        if retired > 0 || retired_reads > 0 || list_len > 0 || shapes_len > 0 {
+            tracing::info!(
+                evict = view_evict_on(),
+                list = list_len,
+                free = free_len,
+                shapes = shapes_len,
+                retired,
+                retired_reads,
+                "placed-view table state"
+            );
+        }
     }
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
@@ -1573,8 +1583,14 @@ impl Views {
 /// table is looked up here, on several recording threads at once in the
 /// world. Readers share it; only a view not seen before (a new table entry
 /// or shape), idle eviction, and a released resource take it alone.
-static VIEWS: std::sync::LazyLock<std::sync::RwLock<Views>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(Views::with_shape_cap(PLACED_SHAPE_CAP)));
+static VIEWS: std::sync::LazyLock<std::sync::RwLock<Views>> = std::sync::LazyLock::new(|| {
+    let cap = if view_evict_on() {
+        PLACED_SHAPE_CAP
+    } else {
+        SHAPES
+    };
+    std::sync::RwLock::new(Views::with_shape_cap(cap))
+});
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -1624,6 +1640,13 @@ type Shape = (bool, [u32; 14], [u32; 14]);
 fn inline() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VESPER_VIEW_INLINE").is_none_or(|v| v != "0"))
+}
+
+/// Whether idle eviction and the bounded placed-view shape cap are active
+/// (`VESPER_VIEW_EVICT=0` disables both for single-binary A/B comparisons).
+fn view_evict_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_VIEW_EVICT").is_none_or(|v| v != "0"))
 }
 
 /// Views named whole in their records since the start: constant buffer
@@ -1789,7 +1812,7 @@ impl Views {
                 i
             }
             None => {
-                if self.free.is_empty() && self.list.len() >= EVICT_HIGH_WATER {
+                if view_evict_on() && self.free.is_empty() && self.list.len() >= EVICT_HIGH_WATER {
                     self.evict_idle_slice(now, IDLE_EVICT_FRAMES, SWEEP_SLICE);
                 }
                 let i = match self.free.pop() {
@@ -1822,6 +1845,9 @@ impl Views {
 #[cfg(windows)]
 fn maybe_sweep_idle_views() {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    if !view_evict_on() {
+        return;
+    }
     static LAST_SWEEP_FRAME: AtomicU64 = AtomicU64::new(0);
     let now = crate::frame::current();
     let prev = LAST_SWEEP_FRAME.load(Relaxed);
